@@ -1,0 +1,13 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: arco
+      POSTGRES_PASSWORD: arco
+      POSTGRES_DB: arco
+    ports:
+      - "5432:5432"
+    volumes:
+      - arco-db:/var/lib/postgresql/data
+volumes:
+  arco-db:
