@@ -1,5 +1,6 @@
 import "server-only";
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { after } from "next/server";
+import { and, asc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import type {
   AppSettings,
@@ -27,10 +28,12 @@ import { participantState } from "@/lib/server/services/participants";
 import { toolsForParticipant } from "@/lib/server/services/mcp";
 import { getRoomForOwner, getRoundForOwner, touchRoom } from "@/lib/server/services/rooms";
 import { buildContext, roomSystemPrompt } from "./context";
-import { emitRoom } from "./events";
+import { emitRoom, flushRoomEvents } from "./events";
 
-// ── Process-wide state (survives dev hot reload) ─────────────────────────────
-type ActiveRound = { controllers: Map<string, AbortController>; cancelled: boolean };
+// ── Instance-local state (survives dev hot reload) ───────────────────────────
+// Only a fast path: Stop, approvals and recovery also work through the database, so any
+// server instance (e.g. on Vercel) can act on work running in another.
+type ActiveRound = { controllers: Map<string, { controller: AbortController; startedAt: number }>; cancelled: boolean };
 type Waiter = { roundId: string; resolve: (approved: boolean) => void };
 const g = globalThis as unknown as {
   __arcoRounds?: Map<string, ActiveRound>;
@@ -51,12 +54,78 @@ const adapterFactory = (): AdapterFactory => g.__arcoFactory ?? defaultAdapterFa
 /** Test hook: wait until all background round work has settled. */
 export async function waitForIdle() {
   while (pending.size) await Promise.allSettled([...pending]);
+  await flushRoomEvents();
 }
 
-function background(p: Promise<unknown>) {
-  const tracked = p.catch((err) => log("orchestrator_error", { message: err instanceof Error ? err.message : String(err) }));
+/** One unit of background work for a round, with a wall-clock deadline. */
+type Job = { roundId: string; startedAt: number; deadlineAt: number };
+
+function newJob(roundId: string): Job {
+  const startedAt = Date.now();
+  return { roundId, startedAt, deadlineAt: startedAt + config.maxRunMs };
+}
+
+/**
+ * Runs `work` while writing the round's heartbeat and watching for a Stop request made on any
+ * instance. Heartbeats let other instances tell live work from work whose server stopped.
+ */
+async function withHeartbeat<T>(job: Job, work: () => Promise<T>): Promise<T> {
+  let busy = false;
+  const beat = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const [r] = await db()
+        .update(schema.discussionRounds)
+        .set({ heartbeatAt: new Date() })
+        .where(eq(schema.discussionRounds.id, job.roundId))
+        .returning({ cancelRequestedAt: schema.discussionRounds.cancelRequestedAt });
+      if (r?.cancelRequestedAt && r.cancelRequestedAt.getTime() >= job.startedAt) abortLocal(job.roundId, r.cancelRequestedAt.getTime());
+    } catch (err) {
+      log("heartbeat_failed", { roundId: job.roundId, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      busy = false;
+    }
+  };
+  await beat();
+  const timer = setInterval(() => void beat(), config.heartbeatMs);
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/**
+ * Starts work after the response is sent. `after()` keeps a serverless function alive until it
+ * finishes (up to the route's maxDuration); outside a request (tests, scripts) it just runs.
+ */
+function background(job: Job, work: () => Promise<unknown>) {
+  const tracked = withHeartbeat(job, work)
+    .catch((err) => log("orchestrator_error", { message: err instanceof Error ? err.message : String(err) }))
+    .finally(() => flushRoomEvents());
   pending.add(tracked);
   void tracked.finally(() => pending.delete(tracked));
+  try {
+    after(() => tracked);
+  } catch {
+    // Not inside a request scope: the promise above already runs on its own.
+  }
+}
+
+/** Aborts this instance's in-flight work for a round that started before `before` (a Stop request time). */
+function abortLocal(roundId: string, before = Number.POSITIVE_INFINITY) {
+  const active = activeRounds.get(roundId);
+  if (active) {
+    active.cancelled = true;
+    for (const { controller, startedAt } of active.controllers.values()) if (startedAt <= before) controller.abort();
+  }
+  for (const waiter of approvals.values()) if (waiter.roundId === roundId) waiter.resolve(false);
+}
+
+/** Time left before the job's deadline, clamped to what timers accept (no deadline → about 24 days). */
+function remainingMs(job: Job) {
+  return Math.min(job.deadlineAt - Date.now(), 2_147_483_647);
 }
 
 // ── Planning ────────────────────────────────────────────────────────────────
@@ -229,7 +298,8 @@ export async function sendMessage(
     .map((item, i) => ({ item, message: result.placeholders[i] }))
     .filter(({ item }) => !item.blocked);
   activeRounds.set(result.round.id, { controllers: new Map(), cancelled: false });
-  background(runRound({ ownerId, room, round: result.round, settings, runnable, loadedAll: loaded }));
+  const job = newJob(result.round.id);
+  background(job, () => runRound({ ownerId, room, round: result.round, settings, runnable, loadedAll: loaded, job }));
   return { round: result.round, duplicate: false, userMessage: result.userMessage, messages: result.placeholders, estimate: summary };
 }
 
@@ -240,6 +310,7 @@ async function runRound(args: {
   settings: AppSettings;
   runnable: Array<{ item: PlanItem; message: Message }>;
   loadedAll: Loaded[];
+  job: Job;
 }) {
   const { ownerId, room, round, settings } = args;
   const roster = args.loadedAll.map((l) => ({ displayName: l.participant.displayName, roleName: l.role.name }));
@@ -259,6 +330,7 @@ async function runRound(args: {
             messageId: message.id,
             item,
             settings,
+            job: args.job,
             buildRequest: () => ({
               participantId: item.participant.id,
               roomId: room.id,
@@ -285,7 +357,7 @@ async function runRound(args: {
   activeRounds.delete(round.id);
   if (final?.status !== "cancelled" && room.autoSynthesis) {
     try {
-      await synthesizeRound(ownerId, round.id, { confirmPaid: !settings.confirmBeforePaidRound, automatic: true });
+      await synthesizeRound(ownerId, round.id, { confirmPaid: !settings.confirmBeforePaidRound, automatic: args.job });
     } catch (err) {
       const e = err instanceof ArcoHttpError ? err.message : toArcoError(err).message;
       await systemMessage(room.id, round.id, `Auto-synthesis skipped: ${e}`);
@@ -344,13 +416,14 @@ async function executeMessage(args: {
   messageId: string;
   item: PlanItem;
   settings: AppSettings;
+  job: Job;
   buildRequest: () => Omit<ParticipantRequest, "signal">;
 }) {
-  const { ownerId, roomId, roundId, messageId, item, settings } = args;
+  const { ownerId, roomId, roundId, messageId, item, settings, job } = args;
   const active = activeRounds.get(roundId);
   if (active?.cancelled) return;
   const controller = new AbortController();
-  active?.controllers.set(messageId, controller);
+  active?.controllers.set(messageId, { controller, startedAt: Date.now() });
 
   const started = Date.now();
   let content = "";
@@ -401,7 +474,11 @@ async function executeMessage(args: {
 
     for (let iteration = 0; ; iteration++) {
       const allowTools = tools.length > 0 && iteration < config.maxToolIterations;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.participantTimeoutMs)]);
+      const left = remainingMs(job);
+      if (left < 5_000) {
+        throw new ArcoError("timeout", "Ran out of time for this request on the server. Retry this participant.");
+      }
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(config.participantTimeoutMs, left))]);
       result = null;
       for await (const ev of adapter.generate({ ...base, toolTurns, tools: allowTools ? tools : undefined, signal })) {
         if (ev.type === "text_delta") {
@@ -434,7 +511,7 @@ async function executeMessage(args: {
       for (const call of calls) {
         const row = toolMap.get(call.name);
         const outcome = row
-          ? await runToolCall({ ownerId, roomId, roundId, messageId, participantId: item.participant.id, row, call, signal: controller.signal })
+          ? await runToolCall({ ownerId, roomId, roundId, messageId, participantId: item.participant.id, row, call, signal: controller.signal, job })
           : { text: "This tool is not permitted for you.", isError: true, summary: null };
         if (outcome.summary) {
           toolSummaries.push(outcome.summary);
@@ -540,6 +617,7 @@ async function runToolCall(args: {
   row: Awaited<ReturnType<typeof toolsForParticipant>>[number];
   call: { id: string; name: string; arguments: Record<string, unknown> };
   signal: AbortSignal;
+  job: Job;
 }): Promise<{ text: string; isError: boolean; summary: ToolCallSummary | null }> {
   const { row, roomId } = args;
   const needsApproval = effectiveRequiresApproval(row.tool);
@@ -570,28 +648,28 @@ async function runToolCall(args: {
   };
 
   if (needsApproval) {
-    const approved = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => finish(false), config.toolApprovalTimeoutMs);
-      const onAbort = () => finish(false);
-      function finish(v: boolean) {
-        clearTimeout(timer);
-        args.signal.removeEventListener("abort", onAbort);
-        approvals.delete(tc.id);
-        resolve(v);
-      }
-      approvals.set(tc.id, { roundId: args.roundId, resolve: finish });
-      args.signal.addEventListener("abort", onAbort, { once: true });
-    });
+    // Leave time for the model to finish after the decision.
+    const waitMs = Math.max(0, Math.min(config.toolApprovalTimeoutMs, remainingMs(args.job) - 30_000));
+    let approved = await waitForDecision(tc.id, args.roundId, waitMs, args.signal);
     if (args.signal.aborted) throw new ArcoError("cancelled");
     if (!approved) {
-      await setStatus({ status: "denied", completedAt: new Date() });
+      // Only deny if no decision was recorded meanwhile (the host may have approved on another instance).
+      const [denied] = await db()
+        .update(schema.toolCalls)
+        .set({ status: "denied", completedAt: new Date() })
+        .where(and(eq(schema.toolCalls.id, tc.id), eq(schema.toolCalls.status, "pending_approval")))
+        .returning();
+      if (denied) emitRoom(roomId, { type: "toolcall.updated", toolCall: denied });
+      else approved = (await toolCallStatus(tc.id)) === "running";
+    }
+    if (!approved) {
       return { text: "The host denied this tool call. Continue without it and say so.", isError: true, summary: summary("denied") };
     }
-    await setStatus({ status: "running" });
   }
 
   try {
-    const raw = await callMcpTool(row.server, row.tool.name, args.call.arguments, args.signal);
+    const callSignal = AbortSignal.any([args.signal, AbortSignal.timeout(Math.max(1_000, remainingMs(args.job) - 10_000))]);
+    const raw = await callMcpTool(row.server, row.tool.name, args.call.arguments, callSignal);
     const clean = sanitizeToolResult(raw, config.maxToolResultChars);
     await setStatus({ status: clean.isError ? "failed" : "completed", sanitizedResult: clean.stored, completedAt: new Date() });
     log("tool_call", { toolCallId: tc.id, server: row.server.id, tool: row.tool.name, ok: !clean.isError });
@@ -605,6 +683,41 @@ async function runToolCall(args: {
   }
 }
 
+async function toolCallStatus(toolCallId: string) {
+  const [r] = await db().select({ status: schema.toolCalls.status }).from(schema.toolCalls).where(eq(schema.toolCalls.id, toolCallId));
+  return r?.status;
+}
+
+/**
+ * Waits for the host's decision. Decisions are written to the tool call row, so they arrive
+ * whichever instance handled the click; a decision on this instance resolves immediately.
+ */
+function waitForDecision(toolCallId: string, roundId: string, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (v: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(poller);
+      signal.removeEventListener("abort", onAbort);
+      approvals.delete(toolCallId);
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const onAbort = () => finish(false);
+    const poller = setInterval(() => {
+      toolCallStatus(toolCallId)
+        .then((status) => {
+          if (status && status !== "pending_approval") finish(status === "running");
+        })
+        .catch(() => {});
+    }, 1_000);
+    approvals.set(toolCallId, { roundId, resolve: finish });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function decideToolCall(ownerId: string, toolCallId: string, approve: boolean) {
   if (!/^[0-9a-f-]{36}$/i.test(toolCallId)) throw notFound();
   const [row] = await db()
@@ -613,14 +726,15 @@ export async function decideToolCall(ownerId: string, toolCallId: string, approv
     .innerJoin(schema.rooms, eq(schema.rooms.id, schema.toolCalls.roomId))
     .where(and(eq(schema.toolCalls.id, toolCallId), eq(schema.rooms.ownerId, ownerId)));
   if (!row) throw notFound();
-  if (row.tc.status !== "pending_approval") throw new ArcoHttpError(409, "This tool call is no longer waiting for approval.");
-  const waiter = approvals.get(toolCallId);
-  if (!waiter) {
-    const [u] = await db().update(schema.toolCalls).set({ status: "denied", completedAt: new Date() }).where(eq(schema.toolCalls.id, toolCallId)).returning();
-    emitRoom(row.tc.roomId, { type: "toolcall.updated", toolCall: u });
-    throw new ArcoHttpError(409, "The participant is no longer waiting for this tool call.");
-  }
-  waiter.resolve(approve);
+  // Atomic: only one decision wins, and only while the call is still waiting.
+  const [u] = await db()
+    .update(schema.toolCalls)
+    .set(approve ? { status: "running" } : { status: "denied", completedAt: new Date() })
+    .where(and(eq(schema.toolCalls.id, toolCallId), eq(schema.toolCalls.status, "pending_approval")))
+    .returning();
+  if (!u) throw new ArcoHttpError(409, "This tool call is no longer waiting for approval.");
+  emitRoom(row.tc.roomId, { type: "toolcall.updated", toolCall: u });
+  approvals.get(toolCallId)?.resolve(approve);
   return { ok: true };
 }
 
@@ -650,16 +764,21 @@ export async function finalizeRound(roundId: string) {
 
 export async function cancelRound(ownerId: string, roundId: string) {
   const round = await getRoundForOwner(ownerId, roundId);
-  const active = activeRounds.get(roundId);
-  if (active) active.cancelled = true;
-  for (const waiter of approvals.values()) if (waiter.roundId === roundId) waiter.resolve(false);
-  for (const c of active?.controllers.values() ?? []) c.abort();
+  const now = new Date();
+  // Work on other instances sees cancelRequestedAt at its next heartbeat (about 2 s).
   const [updated] = await db()
     .update(schema.discussionRounds)
-    .set({ status: "cancelled", completedAt: new Date() })
+    .set({ status: "cancelled", completedAt: now, cancelRequestedAt: now })
     .where(eq(schema.discussionRounds.id, roundId))
     .returning();
+  const denied = await db()
+    .update(schema.toolCalls)
+    .set({ status: "denied", completedAt: now })
+    .where(and(eq(schema.toolCalls.roundId, roundId), eq(schema.toolCalls.status, "pending_approval")))
+    .returning();
+  abortLocal(roundId, now.getTime());
   emitRoom(round.roomId, { type: "round.updated", round: updated });
+  for (const tc of denied) emitRoom(round.roomId, { type: "toolcall.updated", toolCall: tc });
   // Queued messages that never started are marked cancelled directly.
   const queued = await db()
     .update(schema.messages)
@@ -701,6 +820,7 @@ export async function retryParticipant(ownerId: string, roundId: string, partici
       estimate: paidSummary([item], settings),
     });
   }
+  await db().update(schema.discussionRounds).set({ heartbeatAt: new Date() }).where(eq(schema.discussionRounds.id, roundId));
   const updated = await updateMessage(round.roomId, message.id, {
     status: item.blocked ? "failed" : "queued",
     content: "",
@@ -724,8 +844,8 @@ export async function retryParticipant(ownerId: string, roundId: string, partici
   const all = await loadParticipants(round.roomId, { enabledOnly: true });
   const roster = all.map((l) => ({ displayName: l.participant.displayName, roleName: l.role.name }));
   log("participant_retry", { roundId, participantId, retryCount: message.retryCount + 1 });
-  background(
-    (async () => {
+  const job = newJob(roundId);
+  background(job, async () => {
       await executeMessage({
         ownerId,
         roomId: round.roomId,
@@ -733,6 +853,7 @@ export async function retryParticipant(ownerId: string, roundId: string, partici
         messageId: message.id,
         item,
         settings,
+        job,
         buildRequest: () => ({
           participantId,
           roomId: round.roomId,
@@ -747,13 +868,13 @@ export async function retryParticipant(ownerId: string, roundId: string, partici
       await finalizeRound(roundId);
       const r = activeRounds.get(roundId);
       if (r && r.controllers.size === 0) activeRounds.delete(roundId);
-    })(),
-  );
+  });
   return updated;
 }
 
 /** Headmaster synthesis: a separate message built only from this round's visible replies. */
-export async function synthesizeRound(ownerId: string, roundId: string, opts: { confirmPaid?: boolean; automatic?: boolean } = {}) {
+/** `automatic` is the running round's job: auto-synthesis shares its deadline and heartbeat. */
+export async function synthesizeRound(ownerId: string, roundId: string, opts: { confirmPaid?: boolean; automatic?: Job } = {}) {
   const round = await getRoundForOwner(ownerId, roundId);
   if (round.status === "running") throw new ArcoHttpError(409, "Wait for the round to finish before synthesizing.");
   const headmasters = (await loadParticipants(round.roomId, { enabledOnly: false })).filter((l) => l.participant.isHeadmaster);
@@ -819,8 +940,12 @@ export async function synthesizeRound(ownerId: string, roundId: string, opts: { 
     })
     .returning();
   emitRoom(round.roomId, { type: "message.created", message });
-  activeRounds.set(roundId, activeRounds.get(roundId) ?? { controllers: new Map(), cancelled: false });
-  const exec = executeMessage({
+  const local = activeRounds.get(roundId);
+  if (local) local.cancelled = false;
+  else activeRounds.set(roundId, { controllers: new Map(), cancelled: false });
+  const job = opts.automatic ?? newJob(roundId);
+  const exec = () => executeMessage({
+    job,
     ownerId,
     roomId: round.roomId,
     roundId,
@@ -840,35 +965,82 @@ export async function synthesizeRound(ownerId: string, roundId: string, opts: { 
     const r = activeRounds.get(roundId);
     if (r && r.controllers.size === 0) activeRounds.delete(roundId);
   });
-  if (opts.automatic) await exec;
-  else background(exec);
+  if (opts.automatic) await exec();
+  else background(job, exec);
   return message;
 }
 
-/** Called once at server start: replies interrupted by a restart become retryable failures. */
-export async function recoverInterruptedWork() {
+/**
+ * Replies whose server instance stopped (crash, redeploy, serverless time limit) become retryable
+ * failures. Work counts as dead only when its round's heartbeat is stale, so this is safe to run
+ * from any instance at any time, including while other instances are mid-round.
+ */
+export async function recoverStaleWork(roomId?: string) {
+  const cutoff = new Date(Date.now() - config.staleAfterMs);
+  const lastSeen = sql`coalesce(${schema.discussionRounds.heartbeatAt}, ${schema.discussionRounds.startedAt})`;
+  const staleRounds = db()
+    .select({ id: schema.discussionRounds.id })
+    .from(schema.discussionRounds)
+    .where(and(sql`${lastSeen} < ${cutoff.toISOString()}::timestamptz`, roomId ? eq(schema.discussionRounds.roomId, roomId) : undefined));
+
   const interrupted = await db()
     .update(schema.messages)
     .set({
       status: "failed",
       errorCode: "provider_unavailable",
-      errorMessage: "Interrupted because the server restarted. Retry this participant.",
+      errorMessage: "Interrupted because the server stopped before this reply finished. Retry this participant.",
       completedAt: new Date(),
     })
-    .where(inArray(schema.messages.status, ["queued", "streaming"]))
-    .returning({ roundId: schema.messages.roundId });
-  await db()
-    .update(schema.toolCalls)
-    .set({ status: "failed", error: "Interrupted by server restart", completedAt: new Date() })
-    .where(inArray(schema.toolCalls.status, ["pending_approval", "running"]));
-  await db()
-    .update(schema.usageLedger)
-    .set({ status: "committed", costKnown: false })
-    .where(eq(schema.usageLedger.status, "reserved"));
+    .where(
+      and(
+        inArray(schema.messages.status, ["queued", "streaming"]),
+        lt(schema.messages.createdAt, cutoff),
+        inArray(schema.messages.roundId, staleRounds),
+      ),
+    )
+    .returning({ id: schema.messages.id, roomId: schema.messages.roomId, roundId: schema.messages.roundId });
+
+  const ids = interrupted.map((m) => m.id);
+  if (ids.length) {
+    const tcs = await db()
+      .update(schema.toolCalls)
+      .set({ status: "failed", error: "Interrupted: the server stopped", completedAt: new Date() })
+      .where(and(inArray(schema.toolCalls.messageId, ids), inArray(schema.toolCalls.status, ["pending_approval", "running"])))
+      .returning();
+    // A reservation for interrupted work stays counted: the provider may have billed it.
+    await db()
+      .update(schema.usageLedger)
+      .set({ status: "committed", costKnown: false })
+      .where(and(inArray(schema.usageLedger.messageId, ids), eq(schema.usageLedger.status, "reserved")));
+    const full = await db().select().from(schema.messages).where(inArray(schema.messages.id, ids));
+    for (const m of full) emitRoom(m.roomId, { type: "message.updated", message: m });
+    for (const tc of tcs) emitRoom(tc.roomId, { type: "toolcall.updated", toolCall: tc });
+  }
+
   const rounds = await db()
     .select({ id: schema.discussionRounds.id })
     .from(schema.discussionRounds)
-    .where(inArray(schema.discussionRounds.status, ["queued", "running"]));
+    .where(
+      and(
+        inArray(schema.discussionRounds.status, ["queued", "running"]),
+        sql`${lastSeen} < ${cutoff.toISOString()}::timestamptz`,
+        roomId ? eq(schema.discussionRounds.roomId, roomId) : undefined,
+      ),
+    );
   for (const r of rounds) await finalizeRound(r.id);
-  if (interrupted.length || rounds.length) log("recovered_interrupted_work", { messages: interrupted.length, rounds: rounds.length });
+  if (interrupted.length || rounds.length) log("recovered_stale_work", { messages: interrupted.length, rounds: rounds.length });
+}
+
+const lastRecovery = ((globalThis as unknown as { __arcoRecovery?: Map<string, number> }).__arcoRecovery ??= new Map());
+
+/** Cheap, throttled recovery for one room; called when a room is opened. */
+export async function recoverStaleWorkThrottled(roomId: string) {
+  const now = Date.now();
+  if (now - (lastRecovery.get(roomId) ?? 0) < 15_000) return;
+  lastRecovery.set(roomId, now);
+  try {
+    await recoverStaleWork(roomId);
+  } catch (err) {
+    log("recovery_failed", { message: err instanceof Error ? err.message : String(err) });
+  }
 }

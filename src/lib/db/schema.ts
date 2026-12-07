@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigserial,
   boolean,
   customType,
   index,
@@ -196,8 +197,25 @@ export const discussionRounds = pgTable(
     requestImage: boolean("request_image").notNull().default(false),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp("completed_at", { withTimezone: true }),
+    /** Written every few seconds by the instance running this round's work; lets any instance detect dead work. */
+    heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+    /** Set by Stop. Work started before this time aborts, wherever it runs. */
+    cancelRequestedAt: timestamp("cancel_requested_at", { withTimezone: true }),
   },
   (t) => [uniqueIndex("rounds_room_idem_idx").on(t.roomId, t.idempotencyKey)],
+);
+
+// ── Room event outbox ───────────────────────────────────────
+/** Live room events, read by every open SSE stream so updates reach clients on any server instance. Short-lived. */
+export const roomEvents = pgTable(
+  "room_events",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    roomId: uuid("room_id").notNull(),
+    payload: jsonb("payload").$type<unknown>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("room_events_room_idx").on(t.roomId, t.id), index("room_events_created_idx").on(t.createdAt)],
 );
 
 // ── Messages ────────────────────────────────────────────────

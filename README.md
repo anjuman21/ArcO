@@ -70,6 +70,25 @@ In **Integrations**, add a remote MCP server (Streamable HTTP or SSE, with an op
 - Tool output is treated as untrusted data.
 - Private and localhost addresses are blocked unless you set `ARCO_ALLOW_PRIVATE_MCP=true`.
 
+## Deploy on Vercel
+
+ArcO runs on Vercel's serverless functions. Rounds, Stop, tool approvals and live updates coordinate through Postgres, so it doesn't matter which instance handles a request.
+
+1. **Import the repo.** In Vercel, choose **Add New → Project** and import this GitHub repo. The build settings come from `vercel.json`, so leave them as they are.
+2. **Add a database.** In the project, open **Storage → Create Database** and pick **Neon** (it has a free plan). Connect it to all environments. This sets `DATABASE_URL` and `DATABASE_URL_UNPOOLED`. Supabase also works; it sets `POSTGRES_URL`.
+3. **Add environment variables** in **Settings → Environment Variables**:
+   - `AUTH_SECRET`: a random value from the command in "Run it locally".
+   - `CREDENTIAL_ENCRYPTION_KEY`: a second, different random value. Keep a copy somewhere safe: if it changes or is lost, every stored API key becomes unreadable.
+   - `ARCO_OWNER_PASSWORD`: the password you'll sign in with. Without it, nobody can sign in.
+   - Optional: provider keys (`GEMINI_API_KEY` and so on). You can also add keys later in the app.
+4. **Deploy.** Every build runs the database migrations first (`pnpm db:migrate`), then builds the app. If you deployed before adding the database, the build fails at the migration step: add the database, then redeploy.
+
+Things to know on Vercel:
+
+- **Time limit.** Each round must finish within the function's 300-second limit. ArcO stops just before that (280 s, set with `ARCO_MAX_RUN_SECONDS`). A reply cut off this way shows "Timed out" with a Retry button. A participant waiting for a tool approval waits at most until that limit.
+- **Shared database.** Preview and production deployments use the same database unless you connect a separate one to Preview.
+- **Rate limits.** These are counted per server instance, so they're looser on Vercel than on a single server.
+
 ## Tests
 
 ```bash
@@ -101,7 +120,7 @@ The e2e smoke test (Playwright) starts or reuses `pnpm dev` and checks two thing
 - **Next.js App Router.** API routes live in `src/app/api`. Server-only code lives in `src/lib/server`.
 - **Database.** PostgreSQL with Drizzle. The schema is `src/lib/db/schema.ts`; migrations are in `drizzle/`.
 - **Provider adapters.** `src/lib/providers` holds one adapter per documented API, plus the capability registry and the demo adapter.
-- **Orchestrator.** `src/lib/orchestrator` runs a round. It builds each participant's context from the shared thread and runs participants in parallel with limits. Each participant gets its own timeout, cancellation, retry and budget reservation. The orchestrator also runs the MCP tool loop with approvals and the Headmaster synthesis. Live updates stream to the room over Server-Sent Events.
+- **Orchestrator.** `src/lib/orchestrator` runs a round. It builds each participant's context from the shared thread and runs participants in parallel with limits. Each participant gets its own timeout, cancellation, retry and budget reservation. The orchestrator also runs the MCP tool loop with approvals and the Headmaster synthesis. Live updates stream to the room over Server-Sent Events, read from a Postgres outbox table so any instance can serve them.
 - **Security.**
   - Keys are encrypted with AES-256-GCM and are never returned to the browser or written to logs.
   - Sessions use an HMAC-signed cookie.
@@ -115,5 +134,5 @@ The e2e smoke test (Playwright) starts or reuses `pnpm dev` and checks two thing
   - Test each connection in the app once you add keys.
 - **Muse has no provider** until you decide which service it is.
 - **OAuth sign-in for model inference is not implemented.** None of these providers documents it for third-party apps. MCP server OAuth is not implemented either; use a bearer token.
-- **Single process.** Running rounds, tool approvals and rate limits live in memory, so run one app instance. After a restart, rounds that were interrupted are marked as failed and can be retried.
+- **No job queue.** A round runs inside the request that started it (with `after()`), not in a separate worker. If its server instance stops mid-round, the unfinished replies are marked as failed about 45 seconds later and can be retried.
 - **SSRF protection checks each resolved address**, but a DNS-rebinding window remains between the check and the connection.

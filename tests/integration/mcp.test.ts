@@ -145,6 +145,22 @@ describe("MCP tool execution in a round", () => {
     expect(denied.status).toBe("denied");
   });
 
+  it("picks up an approval recorded by another server instance", async () => {
+    const { owner, tool, room, byName } = await setup();
+    await updateTool(owner, tool("create_note").id, { enabled: true });
+    await updateParticipant(owner, byName.Claude.id, { toolPermissions: [tool("create_note").id] });
+    setAdapterFactory(mockFactory({ Claude: { turn: callsTool("create_note", { body: "from another instance" }) } }, []));
+    const notesBefore = mcp.notes.length;
+    const r = await sendMessage(owner, room.id, { content: "write", idempotencyKey: idem() });
+    const pending = await waitFor(async () => (await db().select().from(schema.toolCalls).where(eq(schema.toolCalls.roundId, r.round.id))).find((t) => t.status === "pending_approval"));
+    // What decideToolCall does on a different instance: only the database row changes, no in-memory waiter is resolved.
+    await db().update(schema.toolCalls).set({ status: "running" }).where(eq(schema.toolCalls.id, pending.id));
+    await waitForIdle();
+    expect(mcp.notes.length).toBe(notesBefore + 1);
+    expect((await db().select().from(schema.toolCalls).where(eq(schema.toolCalls.id, pending.id)))[0].status).toBe("completed");
+    await expect(decideToolCall(owner, pending.id, false)).rejects.toThrow(/no longer waiting/);
+  });
+
   it("disconnecting a server revokes participant access and deletes its credential", async () => {
     const { owner, server, tool, byName } = await setup();
     await updateTool(owner, tool("echo").id, { enabled: true });

@@ -8,11 +8,20 @@ export type Db = PostgresJsDatabase<typeof schema>;
 const globalForDb = globalThis as unknown as { __arcoSql?: postgres.Sql; __arcoDb?: Db };
 
 function createDb(): Db {
-  const url = process.env.DATABASE_URL;
+  // POSTGRES_URL is what Vercel's Supabase integration sets; Neon's sets DATABASE_URL.
+  const url = process.env.DATABASE_URL ?? process.env.POSTGRES_URL;
   if (!url) {
     throw new Error("DATABASE_URL is not set. Copy .env.example to .env.local and configure it.");
   }
-  const client = postgres(url, { max: 10, onnotice: () => {} });
+  const serverless = Boolean(process.env.VERCEL);
+  const client = postgres(url, {
+    // Serverless instances are many and short-lived: keep few connections and close idle ones.
+    max: serverless ? 3 : 10,
+    idle_timeout: serverless ? 10 : undefined,
+    // Prepared statements break behind transaction-mode poolers (Neon/Supabase pooled URLs, PgBouncer).
+    prepare: false,
+    onnotice: () => {},
+  });
   globalForDb.__arcoSql = client;
   return drizzle(client, { schema });
 }
