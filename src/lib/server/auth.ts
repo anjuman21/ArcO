@@ -35,8 +35,9 @@ export function verifySession(token: string | undefined, now = Date.now()): stri
   if (!token) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
-  const expected = createHmac("sha256", secret()).update(payload).digest();
-  const given = Buffer.from(sig, "base64url");
+  // Compare the exact encoded text: decoding first would accept alternative spellings of the same signature.
+  const expected = Buffer.from(createHmac("sha256", secret()).update(payload).digest("base64url"));
+  const given = Buffer.from(sig);
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as { sub: string; exp: number };

@@ -70,7 +70,13 @@ describe("session tokens", () => {
   it("verifies valid tokens and rejects tampered or expired ones", () => {
     const t = signSession("host");
     expect(verifySession(t)).toBe("host");
-    expect(verifySession(t.replace(/.$/, (c) => (c === "A" ? "B" : "A")))).toBeNull();
+    // Every single-character change to the signature is rejected, including ones that decode to the same bytes.
+    const [payload, sig] = t.split(".");
+    for (const alt of ["A", "B", "C", "D"]) {
+      if (alt !== sig.at(-1)) expect(verifySession(`${payload}.${sig.slice(0, -1)}${alt}`)).toBeNull();
+    }
+    const forged = Buffer.from(JSON.stringify({ sub: "host", exp: 9_999_999_999 })).toString("base64url");
+    expect(verifySession(`${forged}.${sig}`)).toBeNull();
     expect(verifySession(t, Date.now() + 60 * 60 * 24 * 30 * 1000)).toBeNull();
   });
 });
