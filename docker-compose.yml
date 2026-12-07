@@ -9,5 +9,7 @@ services:
       - "5432:5432"
     volumes:
       - arco-db:/var/lib/postgresql/data
+      # Creates the arco_test database used by `pnpm test` (first start only).
+      - ./scripts/db-init:/docker-entrypoint-initdb.d:ro
 volumes:
   arco-db:
